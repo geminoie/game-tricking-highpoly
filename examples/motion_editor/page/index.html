@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Motion editor</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>Motion editor</h1>
+  <h2 id="motion-title"></h2>
+  <button id="back" hidden>Back to editing</button>
+  <div class="grow"></div>
+  <span id="state" role="status">Loading</span>
+  <button id="undo" title="Undo (Ctrl or Cmd + Z)">Undo</button>
+  <button id="redo" title="Redo (Ctrl or Cmd + Shift + Z)">Redo</button>
+  <button id="show-check" title="Compare every movement with its approved version">Check for regressions</button>
+  <button id="save" class="main" title="Save (Ctrl or Cmd + S)" disabled>Save to file</button>
+</header>
+<div id="notice" hidden></div>
+<main id="editor" hidden>
+  <nav id="motions" aria-label="Motions"></nav>
+  <section id="stage-box">
+    <canvas id="stage"></canvas>
+    <div id="missing" hidden></div>
+    <div id="transport">
+      <button id="play">Pause</button>
+      <div class="group" id="speeds">
+        <button data-speed="1">Normal speed</button>
+        <button data-speed="0.25">Slowed 4x</button>
+      </div>
+      <input id="scrub" type="range" min="0" max="1" step="0.001" value="0" aria-label="Moment in the stride">
+      <output id="moment"></output>
+      <div class="group" id="views">
+        <button data-view="side">Side</button>
+        <button data-view="front">Front</button>
+        <button data-view="back">Back</button>
+      </div>
+    </div>
+    <p id="hint"></p>
+    <p id="about" hidden></p>
+  </section>
+  <section id="curves">
+    <div id="channels" role="listbox" aria-label="What to edit"></div>
+    <div id="plot-box">
+      <div id="plot-head">
+        <h2 id="plot-title"></h2>
+        <span class="key rec" id="key-rec">Recorded</span><span class="key base">Without edits</span><span class="key now">With edits</span>
+        <div class="grow"></div>
+        <label id="alike-box" hidden><input id="alike" type="checkbox"> Left and right alike</label>
+        <label>Points beside it that follow <input id="spread" type="range" min="0" max="5" step="1" value="2"><output id="spread-value"></output></label>
+        <button id="copy"></button>
+        <button id="clear-channel">Clear this curve</button>
+      </div>
+      <canvas id="plot" tabindex="0"></canvas>
+      <p id="readout"></p>
+    </div>
+  </section>
+  <aside>
+    <section id="numbers-box">
+      <h2 id="numbers-title"></h2>
+      <div id="numbers"></div>
+    </section>
+    <section>
+      <h2>Your edits here</h2>
+      <div id="edits"></div>
+    </section>
+    <details open>
+      <summary id="stats-title"></summary>
+      <table id="stats"></table>
+      <details id="all-stats" hidden></details>
+    </details>
+    <details>
+      <summary id="diff-title">Not committed yet</summary>
+      <pre id="diff"></pre>
+    </details>
+    <p id="credit"></p>
+  </aside>
+</main>
+<div id="check" hidden>
+  <div id="check-top">
+    <div class="grow">
+      <h2 id="check-title" role="status"></h2>
+      <p id="check-about"></p>
+    </div>
+    <button id="check-stop">Stop</button>
+    <button id="check-again">Check again</button>
+  </div>
+  <div id="check-notes"></div>
+  <div id="check-cards"></div>
+  <form id="approve" hidden>
+    <label>Your name <input id="approve-by" autocomplete="name" required></label>
+    <label class="grow">Why it changed (optional) <input id="approve-note"></label>
+    <button id="approve-go" class="main"></button>
+    <span id="approve-why"></span>
+  </form>
+  <div id="check-rest"></div>
+  <p id="check-credit" class="small"></p>
+</div>
+<script src="/editor.js"></script>
+<script src="/play.js"></script>
+<script src="/check.js"></script>
+</body>
+</html>

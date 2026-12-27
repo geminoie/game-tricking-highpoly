@@ -1,0 +1,57 @@
+[package]
+name = "game_tricking"
+version = "0.1.0"
+edition = "2021"
+description = "Physics-driven 3D parkour tricking demo with painterly cel-shaded aesthetics (Bevy + Rapier 3D)"
+
+[dependencies]
+bevy = { version = "0.15", default-features = false, features = [
+    "bevy_animation",
+    "bevy_asset",
+    "bevy_core_pipeline",
+    "bevy_gltf",
+    "bevy_pbr",
+    "bevy_render",
+    "bevy_scene",
+    "bevy_sprite",
+    "bevy_text",
+    "bevy_ui",
+    "bevy_winit",
+    "default_font",
+    "jpeg",
+    "png",
+    "tonemapping_luts",
+] }
+rapier3d = "0.22"
+serde = { version = "1.0", features = ["derive"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bevy = { version = "0.15", default-features = false, features = ["x11"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bevy = { version = "0.15", default-features = false, features = ["webgl2"] }
+getrandom = { version = "0.2", features = ["js"] }
+getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+wasm-bindgen = "0.2"
+
+# For the motion guard's pictures (examples/motion_guard); Bevy uses the same versions.
+[dev-dependencies]
+png = "0.18"
+swash = "0.1.19"
+
+# `cargo test` also checks the motion guard's own parts.
+[[example]]
+name = "motion_guard"
+test = true
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
