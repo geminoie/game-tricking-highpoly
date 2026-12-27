@@ -1005,7 +1005,7 @@ pub fn update_highpoly_proto_system(
                 }
                 PolyTier::Original => {
                     **txt = format!(
-                        "{:.0} FPS ({:.1} ms)\n{:.0}K tris (76K char + prims)\n0.0 MB env GLBs",
+                        "{:.0} FPS ({:.1} ms)\n{:.0}K tris (200K char + prims)\n0.0 MB env GLBs",
                         state.smoothed_fps,
                         state.smoothed_ms,
                         tris_k,

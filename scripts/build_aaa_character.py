@@ -49,6 +49,9 @@ def parse_args():
     p.add_argument("--output", default="assets/models/character_rigged.glb")
     p.add_argument("--preview-dir", default="/tmp/aaa_char_previews")
     p.add_argument("--skip-previews", action="store_true")
+    p.add_argument("--body-tris", type=int, default=110000)
+    p.add_argument("--head-tris", type=int, default=90000)
+    p.add_argument("--nrm-res", type=int, default=1024)
     return p.parse_args(argv)
 
 
@@ -65,8 +68,7 @@ def load_image_np(path):
 
 
 def foreground_bbox(rgb, bg_thresh=0.065):
-    """Find tight foreground bounding box (x0, x1, y0, y1) and foreground mask against uniform studio bg."""
-    # Sample border corners to measure exact studio background color
+    """Find tight foreground bounding box (x0, x1, y0, y1) and foreground mask immune to soft studio vignettes."""
     h, w, _ = rgb.shape
     corners = np.concatenate([
         rgb[:12, :12].reshape(-1, 3),
@@ -76,12 +78,26 @@ def foreground_bbox(rgb, bg_thresh=0.065):
     ], axis=0)
     bg = np.median(corners, axis=0)
     diff = np.abs(rgb - bg[None, None, :]).max(axis=2)
-    # Also reject near-white neutral gray pixels near silhouette edges
-    fg = diff > bg_thresh
-    ys, xs = np.where(fg)
+    sat = rgb.max(axis=2) - rgb.min(axis=2)
+    lum = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+
+    # Strict foreground core (immune to soft neutral studio vignette / radial falloff)
+    yy = np.arange(h)[:, None]
+    floor_shadow = (sat < 0.04) & (lum > 0.55) & (yy > h * 0.90)
+    core = ((sat > 0.075) | (lum < 0.73)) & (~floor_shadow)
+    ys, xs = np.where(core)
     if len(xs) < 100:
-        return (0, w - 1, 0, h - 1), fg, bg
-    return (int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())), fg, bg
+        return (0, w - 1, 0, h - 1), (diff > bg_thresh), bg
+    x0, x1, y0, y1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+
+    # Full foreground mask inside tight bbox (preserves white graphic tee & white sneaker midsoles!)
+    xx = np.arange(w)[None, :]
+    in_box = (xx >= x0) & (xx <= x1) & (yy >= y0) & (yy <= y1)
+    # Row-wise local backdrop from left/right margins for crisp white-on-gray tee separation
+    row_bg = 0.5 * (rgb[:, :12, :].mean(axis=1) + rgb[:, -12:, :].mean(axis=1))
+    diff_row = np.abs(rgb - row_bg[:, None, :]).max(axis=2)
+    fg = in_box & (core | (diff_row > 0.035) | (lum > 0.93)) & (~floor_shadow)
+    return (x0, x1, y0, y1), fg, bg
 
 
 def import_glb_single(filepath, name):
@@ -188,17 +204,15 @@ def ensure_outward_normals(obj):
     obj.data.update()
 
 
-def normalize_and_assemble(body_glb, bust_glb, target_height=1.74):
+def normalize_and_assemble(body_glb, bust_glb, target_height=1.74, body_tris=110000, head_tris=90000):
     """
-    Import body (318k) and dedicated head/bust (1.91M), align both facing +Y in Blender (-Z in Bevy),
+    Import body and dedicated head/bust sculpts, align both facing +Y in Blender (-Z in Bevy),
     trim body above collar & bust below neck base, and return:
       (body_low, body_high, head_low, head_high, body_bbox_full, bust_bbox_full, neck_center, choker_z)
     """
     bpy.ops.wm.read_factory_settings(use_empty=True)
 
     # 1. Import and normalize full-body sculpt.
-    # NOTE: Hunyuan3D-2.1 faces -Y in Blender originally, so rotating 180 deg around Z makes it face +Y
-    # (which glTF export_yup=True maps to -Z forward in Bevy!). Let's check actual front direction directly!
     body_high = import_glb_single(body_glb, "BodyHigh")
     bverts = np.array([list(v.co) for v in body_high.data.vertices], dtype=np.float64)
     bmn, bmx = bverts.min(axis=0), bverts.max(axis=0)
@@ -231,17 +245,17 @@ def normalize_and_assemble(body_glb, bust_glb, target_height=1.74):
     neck_center = neck_pts.mean(axis=0) if len(neck_pts) > 20 else np.array([0.0, 0.0, 1.445])
     print(f"Body neck_center={neck_center}")
 
-    # 2. Import dedicated 1.91M close-up bust sculpt
+    # 2. Import dedicated close-up bust sculpt
     bust_raw = import_glb_single(bust_glb, "HeadHigh")
-    decimate_object(bust_raw, 260000)
+    decimate_object(bust_raw, max(320000, head_tris * 3))
 
     hverts = np.array([list(v.co) for v in bust_raw.data.vertices], dtype=np.float64)
     hmn, hmx = hverts.min(axis=0), hverts.max(axis=0)
     hcx = 0.5 * (hmn[0] + hmx[0])
     hcy = 0.5 * (hmn[1] + hmx[1])
-    # Rotate 180 deg around Z so bust faces +Y in Blender (same as body!)
+    # Match body's Hunyuan3D Z-flip (faces +Y in Blender -> -Z in Bevy)
     for v in bust_raw.data.vertices:
-        v.co = Vector((-(v.co.x - hcx), -(v.co.y - hcy), v.co.z))
+        v.co = Vector((flip_body_z * (v.co.x - hcx), flip_body_z * (v.co.y - hcy), v.co.z))
     bust_raw.data.update()
     ensure_outward_normals(bust_raw)
 
@@ -276,15 +290,15 @@ def normalize_and_assemble(body_glb, bust_glb, target_height=1.74):
     choker_z = float(z_choker_raw * bust_scale + head_offset_z)
     print(f"Aligned HeadHigh: scale={bust_scale:.4f}, choker_z={choker_z:.4f}")
 
-    # 3. Cleanly trim BodyHigh above the collar (leave smooth jacket collar & upper chest intact!)
+    # 3. Cleanly trim BodyHigh at z > 1.438 (leaves navy ribbed jacket collar intact, removes BodyHigh's own hair tips!)
     bm = bmesh.new()
     bm.from_mesh(body_high.data)
     del_body = []
     for v in bm.verts:
         r_neck = math.hypot(v.co.x - neck_center[0], v.co.y - neck_center[1])
-        if v.co.z > 1.472:
+        if v.co.z > 1.438:
             del_body.append(v)
-        elif v.co.z > 1.438 and r_neck < 0.064:
+        elif v.co.z > 1.418 and r_neck < 0.056:
             del_body.append(v)
     bmesh.ops.delete(bm, geom=del_body, context="VERTS")
     bm.to_mesh(body_high.data)
@@ -293,7 +307,7 @@ def normalize_and_assemble(body_glb, bust_glb, target_height=1.74):
     keep_largest_island(body_high)
     ensure_outward_normals(body_high)
 
-    # 4. Cleanly trim HeadHigh below collar seam and gently taper bottom neck rim inward so it tucks cleanly inside the chest/collar!
+    # 4. Cleanly trim HeadHigh below collar seam (removes duplicate jacket shoulders while keeping slender neck, choker & full tapered teal hair locks!)
     bm = bmesh.new()
     bm.from_mesh(bust_raw.data)
     del_head = []
@@ -303,10 +317,10 @@ def normalize_and_assemble(body_glb, bust_glb, target_height=1.74):
         r_xy = math.hypot(dx, dy)
         if v.co.z < 1.408:
             del_head.append(v)
-        elif v.co.z < 1.466:
-            in_neck_core = r_xy < 0.056
-            in_back_hair = (dy < -0.050) and (abs(dx) < 0.115) and (v.co.z > 1.444)
-            in_front_locks = (dy > 0.022) and (0.044 < abs(dx) < 0.108) and (v.co.z > 1.440)
+        elif v.co.z < 1.472:
+            in_neck_core = r_xy < 0.054
+            in_back_hair = (dy < -0.055) and (abs(dx) < 0.115) and (v.co.z > 1.448)
+            in_front_locks = (dy > 0.022) and (0.044 < abs(dx) < 0.105) and (v.co.z > 1.442)
             if not (in_neck_core or in_back_hair or in_front_locks):
                 del_head.append(v)
     bmesh.ops.delete(bm, geom=del_head, context="VERTS")
@@ -324,19 +338,19 @@ def normalize_and_assemble(body_glb, bust_glb, target_height=1.74):
     keep_largest_island(bust_raw)
     ensure_outward_normals(bust_raw)
 
-    # 5. Create game-ready decimated duplicates (Head: 40k tris, Body: 36k tris = 76k crisp AAA tris!)
+    # 5. Create high-poly decimated duplicates at target body_tris + head_tris
     body_low = body_high.copy()
     body_low.data = body_high.data.copy()
     body_low.name = "ParkourBody"
     bpy.context.collection.objects.link(body_low)
-    decimate_object(body_low, 36000)
+    decimate_object(body_low, body_tris)
     ensure_outward_normals(body_low)
 
     head_low = bust_raw.copy()
     head_low.data = bust_raw.data.copy()
     head_low.name = "ParkourHead"
     bpy.context.collection.objects.link(head_low)
-    decimate_object(head_low, 40000)
+    decimate_object(head_low, head_tris)
     ensure_outward_normals(head_low)
 
     return body_low, body_high, head_low, bust_raw, body_bbox_full, bust_bbox_full, neck_center, choker_z
@@ -699,11 +713,11 @@ def project_body_pbr(
     v_s = (bmx[2] - pz) / bh
     col_s, val_s = bilinear_sample(s_rgb, s_fg, sx0 + u_s * (sx1 - sx0), sy0 + v_s * (sy1 - sy0))
 
-    # Normal-weighted blend (front = +Y, back = -Y, reinforced by side on outer profile)
-    w_f = np.clip((ny + 0.15) / 0.40, 0.0, 1.0) * val_f.astype(np.float32)
-    w_b = np.clip((-ny + 0.15) / 0.40, 0.0, 1.0) * val_b.astype(np.float32)
-    use_side_zone = (pz < 0.85) | ((pz > 1.10) & (np.abs(px) > 0.14))
-    w_s = (np.clip((np.abs(nx) - 0.55) / 0.35, 0.0, 1.0) * 0.55) * (val_s & use_side_zone).astype(np.float32)
+    # Normal-weighted blend (front = +Y, back = -Y). Skip side-view projection because a straight-arm
+    # profile view overlaps the hip/cargo pocket in A-pose; front+back + smooth inpaint is artifact-free.
+    w_f = np.clip((ny + 0.20) / 0.40, 0.0, 1.0) * val_f.astype(np.float32)
+    w_b = np.clip((-ny + 0.20) / 0.40, 0.0, 1.0) * val_b.astype(np.float32)
+    w_s = np.zeros_like(w_f)
 
     w_sum = w_f + w_b + w_s
     valid = w_sum > 0.05
@@ -1010,25 +1024,50 @@ def skin_character_meshes(body_obj, head_obj, arm_obj, choker_z):
 
     fallback_cnt = 0
     cleaned_cnt = 0
-    gap_zs = np.array([0.70, 0.76, 0.84, 0.92, 1.00, 1.08, 1.12], dtype=np.float64)
-    gap_xs = np.array([0.220, 0.218, 0.202, 0.205, 0.180, 0.138, 0.132], dtype=np.float64)
+
+    # Topological BFS from wrists/hands below armpit (z < 1.16): mathematically impossible for any
+    # cargo pocket or torso vertex to cross into arm bones, or any fingertip to cross into thighs!
+    from collections import deque
+    n_verts = len(body_obj.data.vertices)
+    coords = np.array([[v.co.x, v.co.y, v.co.z] for v in body_obj.data.vertices], dtype=np.float64)
+    full_adj = [[] for _ in range(n_verts)]
+    for e in body_obj.data.edges:
+        a, b = e.vertices[0], e.vertices[1]
+        full_adj[a].append(b)
+        full_adj[b].append(a)
+
+    def bfs_arm(side):
+        seeds = [i for i in range(n_verts) if coords[i, 0] * side > 0.25 and 0.72 < coords[i, 2] < 0.98]
+        vis = set(seeds)
+        q = deque(seeds)
+        while q:
+            u = q.popleft()
+            for nb in full_adj[u]:
+                if nb not in vis and coords[nb, 2] < 1.095:
+                    vis.add(nb)
+                    q.append(nb)
+        return vis
+
+    left_arm_set = bfs_arm(-1.0)
+    right_arm_set = bfs_arm(1.0)
+    print(f"Topological Arm BFS (z<1.095): left={len(left_arm_set)} verts, right={len(right_arm_set)} verts")
+    assert len(left_arm_set) < n_verts // 4 and len(right_arm_set) < n_verts // 4, "Arm BFS leaked into torso!"
+
+    # First pass: compute clean separated per-vertex weight dicts
+    all_weights = [None] * n_verts
+    vert_region = [0] * n_verts  # 0=torso, 1=L_arm, 2=R_arm, 3=L_leg, 4=R_leg
 
     for v in body_obj.data.vertices:
-        co = np.array([v.co.x, v.co.y, v.co.z], dtype=np.float64)
+        vi = v.index
+        co = coords[vi]
         weights = {idx_to_name[g.group]: g.weight for g in v.groups if g.weight > 1e-4}
-        x_gap = float(np.interp(co[2], gap_zs, gap_xs))
-
         weights.pop("Head", None)
 
-        # Strictly separate torso / hips / belt / cargo pants (|x| < x_gap, z < 1.12) from ALL arm & hand bones!
-        if abs(co[0]) < x_gap and co[2] < 1.12:
-            for bad in arm_bones:
-                if bad in weights:
-                    del weights[bad]
-                    cleaned_cnt += 1
+        in_l_arm = vi in left_arm_set or (co[2] >= 1.095 and co[0] < -0.152)
+        in_r_arm = vi in right_arm_set or (co[2] >= 1.095 and co[0] > 0.152)
 
-        # Below crotch (z < 0.72): strict left/right leg separation & zero torso/arm weights!
         if co[2] < 0.72:
+            vert_region[vi] = 3 if co[0] < 0.0 else 4
             for bad in list(arm_bones) + ["Spine", "Chest", "Neck"]:
                 if bad in weights:
                     del weights[bad]
@@ -1043,24 +1082,28 @@ def skin_character_meshes(body_obj, head_obj, arm_obj, choker_z):
                     if bad in weights:
                         del weights[bad]
                         cleaned_cnt += 1
-
-        # Sleeves, cuffs, forearms, thumbs & hands (|x| >= x_gap, z > 0.70): NEVER pull pelvis/legs/spine or opposite arm!
-        if abs(co[0]) >= x_gap and co[2] > 0.70:
+        elif in_l_arm or in_r_arm:
+            vert_region[vi] = 1 if in_l_arm else 2
             for bad in list(l_leg_bones) + list(r_leg_bones) + ["Pelvis", "Spine", "Neck"]:
                 if bad in weights:
                     del weights[bad]
                     cleaned_cnt += 1
-            if co[2] < 1.12:
-                # Below armpit, sleeve/forearm/hand should not stay glued to Chest either!
-                if "Chest" in weights:
-                    del weights["Chest"]
-                    cleaned_cnt += 1
-            if co[0] > 0.0:
+            if co[2] < 1.12 and "Chest" in weights:
+                del weights["Chest"]
+                cleaned_cnt += 1
+            if in_r_arm:
                 for bad in l_arm_bones:
                     weights.pop(bad, None)
             else:
                 for bad in r_arm_bones:
                     weights.pop(bad, None)
+        else:
+            vert_region[vi] = 0
+            if co[2] < 1.12:
+                for bad in arm_bones:
+                    if bad in weights:
+                        del weights[bad]
+                        cleaned_cnt += 1
 
         if sum(weights.values()) < 1e-3:
             fallback_cnt += 1
@@ -1068,29 +1111,54 @@ def skin_character_meshes(body_obj, head_obj, arm_obj, choker_z):
             for bname, (a, b) in bone_segs.items():
                 if bname == "Head":
                     continue
-                if abs(co[0]) < x_gap and co[2] < 1.12 and bname in arm_bones:
+                if vert_region[vi] == 0 and co[2] < 1.12 and bname in arm_bones:
                     continue
-                if co[2] < 0.72 and co[0] < -0.01 and bname.startswith("Right"):
-                    continue
-                if co[2] < 0.72 and co[0] > 0.01 and bname.startswith("Left"):
-                    continue
-                if abs(co[0]) >= x_gap and co[2] > 0.70:
+                if co[2] < 0.72:
+                    if bname in arm_bones or bname in ("Spine", "Chest", "Neck"):
+                        continue
+                    if co[0] < -0.01 and bname.startswith("Right"):
+                        continue
+                    if co[0] > 0.01 and bname.startswith("Left"):
+                        continue
+                if vert_region[vi] in (1, 2):
                     if bname in (l_leg_bones | r_leg_bones | {"Pelvis", "Spine", "Neck"}):
                         continue
                     if co[2] < 1.12 and bname == "Chest":
                         continue
-                    if co[0] > 0.0 and bname in l_arm_bones:
+                    if vert_region[vi] == 2 and bname in l_arm_bones:
                         continue
-                    if co[0] < 0.0 and bname in r_arm_bones:
+                    if vert_region[vi] == 1 and bname in r_arm_bones:
                         continue
                 dists.append((point_segment_dist(co, a, b), bname))
             dists.sort()
-            top = dists[:2]
-            raw = [(bn, math.exp(-((d / 0.065) ** 2))) for d, bn in top]
+            top = dists[:3]
+            raw = [(bn, math.exp(-((d / 0.075) ** 2))) for d, bn in top]
             s = sum(w for _, w in raw) + 1e-8
             weights = {bn: w / s for bn, w in raw}
 
-        top4 = sorted(weights.items(), key=lambda kv: kv[1], reverse=True)[:4]
+        all_weights[vi] = weights
+
+    # Smooth weights strictly within same topological region (4 Laplacian passes) for butter-smooth bends
+    for _ in range(4):
+        nxt = [None] * n_verts
+        for vi, wmap in enumerate(all_weights):
+            nbs = [nb for nb in full_adj[vi] if vert_region[nb] == vert_region[vi]]
+            if not nbs:
+                nxt[vi] = wmap
+                continue
+            acc = {}
+            for k, val in wmap.items():
+                acc[k] = val * 0.55
+            inv = 0.45 / float(len(nbs))
+            for nb in nbs:
+                for k, val in all_weights[nb].items():
+                    acc[k] = acc.get(k, 0.0) + val * inv
+            s = sum(acc.values()) + 1e-8
+            nxt[vi] = {k: val / s for k, val in acc.items() if val / s > 1e-3}
+        all_weights = nxt
+
+    for v in body_obj.data.vertices:
+        top4 = sorted(all_weights[v.index].items(), key=lambda kv: kv[1], reverse=True)[:4]
         total = sum(w for _, w in top4)
         for g in list(v.groups):
             vg_by_name[idx_to_name[g.group]].remove([v.index])
@@ -1209,7 +1277,12 @@ def render_aaa_previews(arm_obj, preview_dir):
 def main():
     args = parse_args()
     body_low, body_high, head_low, head_high, body_bbox, bust_bbox, neck_center, choker_z = (
-        normalize_and_assemble(args.body_glb, args.bust_glb)
+        normalize_and_assemble(
+            args.body_glb,
+            args.bust_glb,
+            body_tris=args.body_tris,
+            head_tris=args.head_tris,
+        )
     )
 
     smart_uv_unwrap(head_low)
@@ -1221,14 +1294,14 @@ def main():
     head_high.hide_viewport = True
 
     h_pos, h_nrm, h_nrm_img, h_ao = bake_geom_maps_and_high_to_low(
-        head_low, head_high, tex_res=2048, nrm_res=1024, prefix="Head", is_head=True
+        head_low, head_high, tex_res=2048, nrm_res=args.nrm_res, prefix="Head", is_head=True
     )
     project_head_pbr(
         head_low, h_pos, h_nrm, h_nrm_img, h_ao, bust_bbox, choker_z, args.front_bust, args.back_bust
     )
 
     b_pos, b_nrm, b_nrm_img, b_ao = bake_geom_maps_and_high_to_low(
-        body_low, body_high, tex_res=2048, nrm_res=1024, prefix="Body", is_head=False
+        body_low, body_high, tex_res=2048, nrm_res=args.nrm_res, prefix="Body", is_head=False
     )
     project_body_pbr(
         body_low, b_pos, b_nrm, b_nrm_img, b_ao, body_bbox, args.front_body, args.back_body, args.side_body
